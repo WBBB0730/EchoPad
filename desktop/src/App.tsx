@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { PhysicalPosition } from "@tauri-apps/api/dpi";
 import { type DragDropEvent, getCurrentWebview } from "@tauri-apps/api/webview";
 import { toast } from "sonner";
 import { ChevronLeftIcon, ClipboardIcon, FileIcon, PlusIcon, SettingsIcon, SmartphoneIcon, TypeIcon, UploadIcon } from "lucide-react";
@@ -14,8 +15,9 @@ import { useUpdateStatus } from "./update";
 type Phone = { id: string; name: string; online: boolean };
 
 type Status = {
-  pairingLink: string;
-  pairingQrSvg: string;
+  /** 还没有局域网地址时为空，配对码图也一样。 */
+  pairingLink: string | null;
+  pairingQrSvg: string | null;
   phones: Phone[];
   /** 版本不兼容时需要更新的一端（ADR-0010）。 */
   outdated: "mobile" | "desktop" | null;
@@ -227,10 +229,11 @@ function App() {
 }
 
 /**
- * 拖放位置下的在线手机卡片。Tauri 2.12（wry 0.57）在 macOS 上给的拖放位置虽然标着物理像素，实际已经是页面坐标，
- * 所以不按屏幕倍数换算；Tauri 改成真正的物理像素后，这里要先 `position.toLogical(window.devicePixelRatio)`。
+ * 拖放位置下的在线手机卡片。拖放位置标着物理像素，Windows 上要换算成页面坐标；Tauri 2.12（wry 0.57）在 macOS 上给的
+ * 实际已经是页面坐标，不换算，等 Tauri 改成真正的物理像素后，两个系统都要换算。
  */
-function phoneCardAt({ x, y }: { x: number; y: number }) {
+function phoneCardAt(position: PhysicalPosition) {
+  const { x, y } = navigator.userAgent.includes("Windows") ? position.toLogical(window.devicePixelRatio) : position;
   return document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-drop-phone-id]")?.dataset.dropPhoneId ?? null;
 }
 
@@ -250,6 +253,9 @@ function DropOverlay({ phoneName, variant }: { phoneName: string; variant: "wind
 }
 
 function PairingCode({ status }: { status: Status }) {
+  if (!status.pairingQrSvg) {
+    return <p className="text-sm text-muted-foreground">电脑没有连接局域网，连接后显示配对码</p>;
+  }
   return (
     <>
       <div

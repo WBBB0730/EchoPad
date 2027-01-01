@@ -88,8 +88,8 @@ pub enum SendPlan {
 
 pub struct ServerContext {
     pub desktop_name: String,
-    /// 配对码里的局域网地址，电脑换了网络后会更新。
-    host: Mutex<IpAddr>,
+    /// 配对码里的局域网地址，电脑换了网络后会更新；启动以来还没连过局域网时为 `None`。
+    host: Mutex<Option<IpAddr>>,
     /// 本机监听的端口，写入配对码。
     port: u16,
     /// 电脑端证书的指纹，放进配对码（ADR-0014）。
@@ -123,7 +123,7 @@ struct Session {
 impl ServerContext {
     pub fn new(
         desktop_name: String,
-        host: IpAddr,
+        host: Option<IpAddr>,
         port: u16,
         fingerprint: String,
         pairing: PairingStore,
@@ -154,20 +154,16 @@ impl ServerContext {
         context
     }
 
-    pub fn pairing_link(&self) -> String {
+    /// 还没有局域网地址时为 `None`。
+    pub fn pairing_link(&self) -> Option<String> {
+        let host = (*self.host.lock().unwrap())?;
         let pairing = self.pairing.lock().unwrap();
-        pairing_link(
-            *self.host.lock().unwrap(),
-            self.port,
-            pairing.pairing_token(),
-            pairing.desktop_id(),
-            &self.fingerprint,
-        )
+        Some(pairing_link(host, self.port, pairing.pairing_token(), pairing.desktop_id(), &self.fingerprint))
     }
 
     /// 电脑换了网络或 IP 后更新配对码里的地址。
     pub fn update_host(&self, host: IpAddr) {
-        let changed = std::mem::replace(&mut *self.host.lock().unwrap(), host) != host;
+        let changed = self.host.lock().unwrap().replace(host) != Some(host);
         if changed {
             self.status.set_pairing_link(self.pairing_link());
         }
@@ -1072,7 +1068,7 @@ mod tests {
             downloads: downloads.clone(),
             notify: Box::new(move |message| notified.lock().unwrap().push(message)),
         };
-        let context = Arc::new(ServerContext::new("Test Mac".into(), host, PORT, certificate.fingerprint(), pairing, status, system));
+        let context = Arc::new(ServerContext::new("Test Mac".into(), Some(host), PORT, certificate.fingerprint(), pairing, status, system));
         context.set_dictation(dictation);
         context.set_clipboard(&ClipboardSettings::default());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -1594,7 +1590,7 @@ mod tests {
     async fn pairing_issues_a_device_key_that_works_for_later_connections() {
         let harness = start_server(None).await;
         let token = harness.pairing_token();
-        let link = harness.context.status.snapshot().pairing_link;
+        let link = harness.context.status.snapshot().pairing_link.unwrap();
         assert!(link.contains(&format!("fp={}", harness.context.fingerprint)));
 
         let (_, reply) = harness.connect("phone-1", hello::Credential::PairingToken(token.clone())).await;
@@ -1606,7 +1602,7 @@ mod tests {
         assert_eq!(welcome.operating_system(), OPERATING_SYSTEM);
         assert!(!device_key.is_empty());
         assert_eq!(desktop_id, harness.context.pairing.lock().unwrap().desktop_id());
-        assert!(!harness.context.status.snapshot().pairing_link.contains(&token));
+        assert!(!harness.context.status.snapshot().pairing_link.unwrap().contains(&token));
 
         let (_, reply) = harness.connect("phone-1", hello::Credential::DeviceKey(device_key)).await;
         assert!(matches!(reply, server_message::Body::Welcome(Welcome { device_key, .. }) if device_key.is_empty()));
@@ -1968,7 +1964,7 @@ mod tests {
 
         harness.context.update_host(IpAddr::from([192, 168, 1, 30]));
 
-        let link = harness.context.status.snapshot().pairing_link;
+        let link = harness.context.status.snapshot().pairing_link.unwrap();
         assert!(link.starts_with("echopad://pair?host=192.168.1.30&port=47321&"));
     }
 

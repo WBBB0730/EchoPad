@@ -9,8 +9,9 @@ use serde::Serialize;
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    pub pairing_link: String,
-    pub pairing_qr_svg: String,
+    /// 还没有局域网地址时为 `None`，配对码图也一样。
+    pub pairing_link: Option<String>,
+    pub pairing_qr_svg: Option<String>,
     pub phones: Vec<PhoneStatus>,
     /// 最近一次因版本不兼容拒绝连接时需要更新的一端；有手机端连上后清除（ADR-0010）。
     pub outdated: Option<OutdatedApp>,
@@ -47,8 +48,8 @@ impl StatusHub {
     pub fn new(notify: impl Fn(&Status) + Send + Sync + 'static) -> Self {
         Self {
             status: Mutex::new(Status {
-                pairing_link: String::new(),
-                pairing_qr_svg: String::new(),
+                pairing_link: None,
+                pairing_qr_svg: None,
                 phones: Vec::new(),
                 outdated: None,
                 input_permission: None,
@@ -63,10 +64,10 @@ impl StatusHub {
         self.status.lock().unwrap().clone()
     }
 
-    pub fn set_pairing_link(&self, link: String) {
-        tracing::debug!(%link, "pairing link changed");
+    pub fn set_pairing_link(&self, link: Option<String>) {
+        tracing::debug!(?link, "pairing link changed");
         self.update(|status| {
-            status.pairing_qr_svg = qr_svg(&link);
+            status.pairing_qr_svg = link.as_deref().map(qr_svg);
             status.pairing_link = link;
         });
     }

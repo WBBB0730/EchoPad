@@ -18,7 +18,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, Emitter, Manager, RunEvent, WebviewWindow, WindowEvent,
@@ -572,7 +571,7 @@ fn build_state(app: &tauri::AppHandle, port: u16, dev: bool) -> anyhow::Result<(
     let certificate = DesktopCertificate::load_or_create(&config_dir)?;
     let pairing = PairingStore::load(config_dir.join("paired-devices.json"))?;
     let settings = SettingsStore::load(config_dir.join("settings.json"))?;
-    let host = discovery::lan_address().context("failed to find the LAN address")?;
+    let host = discovery::lan_address();
 
     let handle = app.clone();
     // 右键菜单只在在线的手机端变了时重建。
@@ -582,8 +581,12 @@ fn build_state(app: &tauri::AppHandle, port: u16, dev: bool) -> anyhow::Result<(
         let online: Vec<_> = status.phones.iter().filter(|phone| phone.online).cloned().collect();
         let mut previous = online_phones.lock().unwrap();
         if *previous != online {
-            update_tray_menu(&handle, &online);
-            *previous = online;
+            *previous = online.clone();
+            // 建菜单要在主线程上做。这里只排队、不等它做完：主线程可能正等着上面的锁。
+            let app = handle.clone();
+            if let Err(err) = handle.run_on_main_thread(move || update_tray_menu(&app, &online)) {
+                tracing::warn!("failed to update the tray menu on the main thread: {err}");
+            }
         }
     }));
     let permission_status = status.clone();
@@ -646,7 +649,7 @@ mod tests {
 
     fn state() -> AppState {
         let dir = std::env::temp_dir().join(format!("echopad-app-{}", uuid::Uuid::new_v4()));
-        let host = IpAddr::from(Ipv4Addr::LOCALHOST);
+        let host = Some(IpAddr::from(Ipv4Addr::LOCALHOST));
         let pairing = PairingStore::load(dir.join("paired-devices.json")).unwrap();
         let status = Arc::new(StatusHub::new(|_| {}));
         AppState {

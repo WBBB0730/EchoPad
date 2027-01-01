@@ -1,11 +1,14 @@
 //! 在局域网里广播电脑端（docs/prd/pairing.md）：电脑的地址变了以后，手机端按电脑端标识找到它的新地址。
 //! 找到的地址仍要通过证书校验（ADR-0014），冒充的广播拿不到设备密钥。
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr},
+};
 
 use anyhow::Result;
-use if_addrs::Interface;
 use mdns_sd::{DaemonEvent, IfKind, ServiceDaemon, ServiceInfo};
+use netdev::{Interface, interface::types::InterfaceType};
 
 /// 手机端按这个服务类型查找电脑端。
 const SERVICE_TYPE: &str = "_echopad._tcp.local.";
@@ -31,18 +34,28 @@ pub fn advertise(desktop_name: &str, desktop_id: &str, port: u16) -> Result<Serv
 
 /// 本机在局域网里的 IPv4 地址，写进配对码；没有局域网时为 `None`。
 pub fn lan_address() -> Option<IpAddr> {
-    let interfaces = if_addrs::get_if_addrs().ok()?;
-    interfaces.iter().find(|interface| is_lan(interface)).map(Interface::ip)
+    pick_lan_address(netdev::interfaces())
 }
 
-/// 正在工作的局域网网卡。不算回环和自分配的链路本地地址，也不算代理、VPN 建的点对点虚拟网卡
-/// （例如代理软件的 198.18.0.1）：Wi-Fi 断开的那一会儿，它们会排在局域网网卡前面。
-fn is_lan(interface: &Interface) -> bool {
-    interface.ip().is_ipv4()
-        && interface.is_oper_up()
-        && !interface.is_loopback()
-        && !interface.is_link_local()
-        && !interface.is_p2p()
+/// 优先取有网关的网卡：虚拟机、WSL 建的虚拟网卡看起来和真网卡一样，但没有网关，手机连不到它们的地址。
+/// 都没有网关时（例如电脑自己开的热点）取第一块。
+fn pick_lan_address(interfaces: impl IntoIterator<Item = Interface>) -> Option<IpAddr> {
+    interfaces
+        .into_iter()
+        .filter_map(|interface| Some((interface.gateway.is_none(), lan_ipv4(&interface)?)))
+        .min_by_key(|(without_gateway, _)| *without_gateway)
+        .map(|(_, address)| address.into())
+}
+
+/// 正在工作的局域网网卡的地址。不算回环和自分配的链路本地地址，也不算代理、VPN 建的虚拟网卡（例如代理软件的
+/// 198.18.0.1）：macOS 上它们是点对点网卡，Windows 上是隧道或者厂商自定义的虚拟网卡。
+fn lan_ipv4(interface: &Interface) -> Option<Ipv4Addr> {
+    let vpn = interface.is_point_to_point()
+        || matches!(interface.if_type, InterfaceType::Tunnel | InterfaceType::ProprietaryVirtual);
+    if !interface.is_running() || interface.is_loopback() || vpn {
+        return None;
+    }
+    interface.ipv4_addrs().into_iter().find(|address| !address.is_link_local())
 }
 
 /// 本机的地址增减时调用 `on_change`，例如电脑换了 Wi-Fi 或重新分配了 IP。
@@ -58,38 +71,48 @@ pub async fn watch_addresses(daemon: &ServiceDaemon, on_change: impl Fn()) -> Re
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
-    use if_addrs::{IfAddr, IfOperStatus, Ifv4Addr};
+    use netdev::{NetworkDevice, interface::flags};
 
     use super::*;
 
-    fn interface(name: &str, ip: [u8; 4], running: bool, p2p: bool) -> Interface {
-        Interface {
-            name: name.into(),
-            addr: IfAddr::V4(Ifv4Addr {
-                ip: Ipv4Addr::from(ip),
-                netmask: Ipv4Addr::new(255, 255, 255, 0),
-                prefixlen: 24,
-                broadcast: None,
-            }),
-            index: None,
-            oper_status: if running { IfOperStatus::Up } else { IfOperStatus::Unknown },
-            is_p2p: p2p,
-            #[cfg(windows)]
-            adapter_name: String::new(),
-        }
+    const UP: u32 = flags::IFF_UP as u32;
+    #[cfg(unix)]
+    const RUNNING: u32 = UP | flags::IFF_RUNNING as u32;
+    #[cfg(windows)]
+    const RUNNING: u32 = UP;
+
+    fn interface(ip: [u8; 4], if_type: InterfaceType, flags: u32) -> Interface {
+        Interface { ipv4: vec![format!("{}/24", Ipv4Addr::from(ip)).parse().unwrap()], if_type, flags, ..Interface::dummy() }
+    }
+
+    fn with_gateway(interface: Interface) -> Interface {
+        Interface { gateway: Some(NetworkDevice::new()), ..interface }
     }
 
     #[test]
     fn only_working_lan_interfaces_count() {
-        assert!(is_lan(&interface("en0", [192, 168, 76, 2], true, false)));
-        assert!(is_lan(&interface("en0", [10, 237, 15, 102], true, false)));
+        let ethernet = InterfaceType::Ethernet;
+        let lan = interface([192, 168, 76, 2], ethernet, RUNNING);
+        assert_eq!(lan_ipv4(&lan), Some(Ipv4Addr::new(192, 168, 76, 2)));
 
-        // Wi-Fi 断开时代理软件的虚拟网卡排在前面，不能当成局域网地址。
-        assert!(!is_lan(&interface("utun4", [198, 18, 0, 1], true, true)));
-        assert!(!is_lan(&interface("lo0", [127, 0, 0, 1], true, false)));
-        assert!(!is_lan(&interface("en0", [169, 254, 3, 7], true, false)));
-        assert!(!is_lan(&interface("en1", [192, 168, 1, 5], false, false)));
+        // 代理软件的虚拟网卡，依次是 macOS 上和 Windows 上的样子。
+        assert_eq!(lan_ipv4(&interface([198, 18, 0, 1], InterfaceType::Tunnel, RUNNING | flags::IFF_POINTOPOINT as u32)), None);
+        assert_eq!(lan_ipv4(&interface([198, 18, 0, 1], InterfaceType::ProprietaryVirtual, RUNNING)), None);
+        assert_eq!(lan_ipv4(&interface([127, 0, 0, 1], InterfaceType::Loopback, RUNNING | flags::IFF_LOOPBACK as u32)), None);
+        assert_eq!(lan_ipv4(&interface([169, 254, 3, 7], ethernet, RUNNING)), None);
+        assert_eq!(lan_ipv4(&interface([192, 168, 1, 5], ethernet, 0)), None);
+    }
+
+    #[test]
+    fn an_interface_with_a_gateway_is_preferred() {
+        let virtual_machine = interface([192, 168, 56, 1], InterfaceType::Ethernet, RUNNING);
+        let wifi = with_gateway(interface([192, 168, 31, 32], InterfaceType::Wireless80211, RUNNING));
+        // 代理软件的虚拟网卡也可能带网关。
+        let proxy = with_gateway(interface([198, 18, 0, 1], InterfaceType::ProprietaryVirtual, RUNNING));
+
+        let picked = pick_lan_address([proxy.clone(), virtual_machine.clone(), wifi]);
+        assert_eq!(picked, Some(IpAddr::from([192, 168, 31, 32])));
+        assert_eq!(pick_lan_address([proxy.clone(), virtual_machine]), Some(IpAddr::from([192, 168, 56, 1])));
+        assert_eq!(pick_lan_address([proxy]), None);
     }
 }
